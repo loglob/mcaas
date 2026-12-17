@@ -12,7 +12,6 @@ def parser() -> argparse.ArgumentParser:
 
 	sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
 
-	sub.add_parser("help", help="Shows this page")
 	sub.add_parser("start", help="Starts the server. Does not daemonize, runs until the server is stopped")
 	sub.add_parser("stop", help="Performs graceful shutdown of the server. Blocks until the server is actually stopped")
 
@@ -29,8 +28,8 @@ def parser() -> argparse.ArgumentParser:
 
 	# exec and echo pass their arguments through verbatim, including leading dashes
 	execute = sub.add_parser("exec", usage="mcaas [options...] exec <command...>",
-		help="Runs a single Minecraft command on the server. All given arguments are concatenated to form a single command")
-	execute.add_argument("words", nargs=argparse.REMAINDER, metavar="command...", help="Words of the Minecraft command to run")
+		help="Runs a single Minecraft command on the server")
+	execute.add_argument("words", nargs=argparse.REMAINDER, metavar="command...", help="Concatenated to form the command to run")
 
 	echo = sub.add_parser("echo", usage="mcaas [options...] echo [message...]", 
 	help="Echoes to in-game chat. If no message is given, echoes stdin (line-buffered) instead")
@@ -43,13 +42,9 @@ def parser() -> argparse.ArgumentParser:
 	return p
 
 def parseArgs(argv : list[str]|None = None) -> argparse.Namespace:
-	""" Parses command line arguments. Exits on malformed input or if the help page was requested. """
+	""" Parses command line arguments. Exits on malformed input or if --help was given. """
 	p = parser()
 	args = p.parse_args(argv)
-
-	if args.command == "help":
-		p.print_help()
-		p.exit()
 
 	# argparse keeps the '--' that lets a passed-through message start with a dash
 	if args.command in ("exec", "echo") and args.words[:1] == ["--"]:
