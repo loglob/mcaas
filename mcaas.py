@@ -3,6 +3,38 @@
 import argparse
 import os
 
+def start():
+	""" Starts the server. Does not daemonize, runs until the server is stopped """
+	raise NotImplementedError
+
+def stop():
+	""" Performs graceful shutdown of the server. Blocks until the server is actually stopped """
+	raise NotImplementedError
+
+def update(version : str, force : bool):
+	""" Changes the installed game version """
+	raise NotImplementedError
+
+def backup():
+	""" Creates a timestamped world backup """
+	raise NotImplementedError
+
+def restore(timestamp : str):
+	""" Restores a backup created by backup """
+	raise NotImplementedError
+
+def execute(words : list[str]):
+	""" Runs a single Minecraft command on the server """
+	raise NotImplementedError
+
+def echo(words : list[str]):
+	""" Echoes to in-game chat. If no message is given, echoes stdin (line-buffered) instead """
+	raise NotImplementedError
+
+def shell():
+	""" Opens an interactive command prompt to the server. Also received in-game chat and command responses """
+	raise NotImplementedError
+
 class ChangeDir(argparse.Action):
 	""" An argparse action that changes the working directory to its argument """
 
@@ -21,32 +53,33 @@ def parser() -> argparse.ArgumentParser:
 
 	sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
 
-	sub.add_parser("start", help="Starts the server. Does not daemonize, runs until the server is stopped")
-	sub.add_parser("stop", help="Performs graceful shutdown of the server. Blocks until the server is actually stopped")
+	sub.add_parser("start", help=start.__doc__).set_defaults(run=start)
+	sub.add_parser("stop", help=stop.__doc__).set_defaults(run=stop)
 
-	update = sub.add_parser("update", help="Changes the installed game version")
-	update.add_argument("-f", "--force", action="store_true", 
+	updateCmd = sub.add_parser("update", help=update.__doc__)
+	updateCmd.set_defaults(run=update)
+	updateCmd.add_argument("-f", "--force", action="store_true", 
 		help="Also operate on directories that do not look like current mcaas installs. (e.g. empty ones)")
-	update.add_argument("version", 
+	updateCmd.add_argument("version", 
 		help="Game version to install. '+fabric' is accepted as suffix to also install fabric mod loader")
 
-	sub.add_parser("backup", help="Creates a timestamped world backup")
+	sub.add_parser("backup", help=backup.__doc__).set_defaults(run=backup)
 
-	restore = sub.add_parser("restore", help="Restores a backup created by backup")
-	restore.add_argument("timestamp", help="Timestamp of the backup to restore")
+	restoreCmd = sub.add_parser("restore", help=restore.__doc__)
+	restoreCmd.set_defaults(run=restore)
+	restoreCmd.add_argument("timestamp", help="Timestamp of the backup to restore")
 
 	# exec and echo pass their arguments through verbatim, including leading dashes
-	execute = sub.add_parser("exec", usage="mcaas [options...] exec <command...>",
-		help="Runs a single Minecraft command on the server")
-	execute.add_argument("words", nargs=argparse.REMAINDER, metavar="command...", help="Concatenated to form the command to run")
+	execCmd = sub.add_parser("exec", usage="mcaas [options...] exec <command...>", help=execute.__doc__)
+	execCmd.set_defaults(run=execute)
+	execCmd.add_argument("words", nargs=argparse.REMAINDER, metavar="command...", help="Concatenated to form the command to run")
 
-	echo = sub.add_parser("echo", usage="mcaas [options...] echo [message...]", 
-	help="Echoes to in-game chat. If no message is given, echoes stdin (line-buffered) instead")
-	echo.add_argument("words", nargs=argparse.REMAINDER, metavar="message...",
+	echoCmd = sub.add_parser("echo", usage="mcaas [options...] echo [message...]", help=echo.__doc__)
+	echoCmd.set_defaults(run=echo)
+	echoCmd.add_argument("words", nargs=argparse.REMAINDER, metavar="message...",
 		help="Message to echo. If omitted, stdin is echoed instead")
 
-	sub.add_parser("shell",
-		help="Opens an interactive command prompt to the server. Also received in-game chat and command responses")
+	sub.add_parser("shell", help=shell.__doc__).set_defaults(run=shell)
 
 	return p
 
@@ -65,5 +98,8 @@ def parseArgs(argv : list[str]|None = None) -> argparse.Namespace:
 	return args
 
 if __name__ == "__main__":
-	args = parseArgs()
-	todo()
+	args = vars(parseArgs())
+	run = args.pop("run")
+	del args["command"]
+
+	run(**args)
