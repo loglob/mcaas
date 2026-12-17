@@ -3,6 +3,7 @@
 import argparse
 import io
 import os
+import sys
 import string
 from dataclasses import dataclass, fields, MISSING
 from pathlib import Path
@@ -15,6 +16,8 @@ class Manifest:
 	""" The version string of the currently installed jar """
 	service : str|None = None
 	""" The SystemD service name the server uses. None if SystemD is not used. """
+	jre : str|None = None
+	""" Path to the JRE to use. Omit to use the one in PATH instead. """
 
 ESCAPES = { "n": "\n", "r": "\r", "t": "\t", "f": "\f" }
 """ The escape sequences that do not stand for themselves """
@@ -125,6 +128,10 @@ def fromConfig[T](cls : type[T], conf : dict[str,str], what : str = "config file
 
 	return cls(**kwargs)
 
+def error(msg : str) -> Never:
+	print(msg, file=sys.stderr)
+	sys.exit(1)
+
 def readManifest() -> Manifest|None:
 	""" Reads the manifest of the server in the working directory, or None if it has none """
 	try:
@@ -135,9 +142,43 @@ def readManifest() -> Manifest|None:
 
 	return fromConfig(Manifest, conf, "manifest file")
 
+def readProperties() -> dict[str,str]|None:
+	try:
+		with Path("server.properties").open("r") as f:
+			return parseConfig(f)
+	except FileNotFoundError:
+		return None
+
 def start():
 	""" Starts the server. Does not daemonize, runs until the server is stopped """
-	raise NotImplementedError
+	manifest = readManifest()
+
+	if manifest is None:
+		error("Not a mcaas directory")
+
+	props = readProperties()
+
+	if props is None:
+		error("No server.properties found")
+	if props.get('enable-rcon') != 'true' or not props.get('rcon.password'):
+		error("RCON is not configured")
+
+	jreArgs = []
+
+	try:
+		jreArgs = Path("jre_args").read_text().split()
+	except FileNotFoundError:
+		pass
+
+	if not manifest.service:
+		# TODO: check for running server and refuse startup (otherwise this clobbers PID and this process dies anyways)
+		Path("mcaas.pid").write_text(str(os.getpid()))
+
+	# just in case anything is left in buffer before exec
+	sys.stderr.flush()
+	sys.stdout.flush()
+	# TODO: check what the proper jar file is (fabric launcher?)
+	os.execvp(manifest.jre or "java", ["java", *jreArgs, "-jar", "server.jar", "nogui"])
 
 def stop():
 	""" Performs graceful shutdown of the server. Blocks until the server is actually stopped """
