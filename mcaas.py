@@ -1,13 +1,22 @@
 #!/usr/bin/env python
 
 import argparse
-from pathlib import Path
+import os
+
+class ChangeDir(argparse.Action):
+	""" An argparse action that changes the working directory to its argument """
+
+	def __call__(self, parser, namespace, values, option_string = None):
+		try:
+			os.chdir(values)
+		except OSError as e:
+			parser.error(f"cannot enter '{values}': {e.strerror}")
 
 def parser() -> argparse.ArgumentParser:
 	""" Builds the mcaas argument parser """
 	p = argparse.ArgumentParser(prog="mcaas", usage="mcaas [options...] <command>")
 
-	p.add_argument("-d", "--dir", type=Path, default=Path.cwd(),
+	p.add_argument("-d", "--dir", action=ChangeDir, default=argparse.SUPPRESS, metavar="DIR",
 		help="Looks in the given directory instead of the working directory for server files")
 
 	sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
