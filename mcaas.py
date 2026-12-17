@@ -4,14 +4,16 @@ import argparse
 import io
 import os
 import string
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, MISSING
 from pathlib import Path
+from types import UnionType
+from typing import Union, get_args, get_origin, get_type_hints
 
 @dataclass
 class Manifest:
 	version : str
 	""" The version string of the currently installed jar """
-	service : str|None
+	service : str|None = None
 	""" The SystemD service name the server uses. None if SystemD is not used. """
 
 ESCAPES = { "n": "\n", "r": "\r", "t": "\t", "f": "\f" }
@@ -88,25 +90,50 @@ def parseConfig(file : io.TextIOBase) -> dict[str,str]:
 	flush()
 	return conf
 
+def fromConfig[T](cls : type[T], conf : dict[str,str], what : str = "config file") -> T:
+	"""	Instantiates a dataclass from a parsed config file. Every field is read from the
+		entry of the same name, and fields that have a default may be omitted.
+		Only str fields are supported. """
+	hints = get_type_hints(cls)
+	kwargs = {}
+
+	for field in fields(cls):
+		if field.name not in conf:
+			if field.default is MISSING and field.default_factory is MISSING:
+				raise ValueError(f"Malformed {what}: Missing '{field.name}' key")
+			continue
+
+		kind = hints[field.name]
+
+		# an optional field is written as a union with None, and read as its other type
+		if get_origin(kind) in (Union, UnionType):
+			union = [ a for a in get_args(kind) if a is not type(None) ]
+
+			if len(union) == 1:
+				kind = union[0]
+
+		if kind is not str:
+			name = kind.__name__ if isinstance(kind, type) else kind
+			raise TypeError(f"Cannot read {cls.__name__}.{field.name} of type {name}, only str fields are supported")
+
+		kwargs[field.name] = conf[field.name]
+
+	superfluous = conf.keys() - { field.name for field in fields(cls) }
+
+	if superfluous:
+		raise ValueError(f"Malformed {what}: Superfluous keys {', '.join(sorted(superfluous))}")
+
+	return cls(**kwargs)
+
 def readManifest() -> Manifest|None:
-	""" Reads mcaas's own manifest file, or returns None if the current dir has none """
+	""" Reads the manifest of the server in the working directory, or None if it has none """
 	try:
 		with Path(".mcaas").open("r") as f:
 			conf = parseConfig(f)
 	except FileNotFoundError:
 		return None
 
-	version = conf.pop("version", None)
-
-	if version is None:
-		raise ValueError("Malformed manifest file: Missing 'version' key")
-
-	service = conf.pop("service", None)
-
-	if conf:
-		raise ValueError(f"Malformed manifest file: Superfluous keys {', '.join(conf)}")
-
-	return Manifest(version, service)
+	return fromConfig(Manifest, conf, "manifest file")
 
 def start():
 	""" Starts the server. Does not daemonize, runs until the server is stopped """
