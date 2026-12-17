@@ -1,7 +1,112 @@
 #!/usr/bin/env python
 
 import argparse
+import io
 import os
+import string
+from dataclasses import dataclass
+from pathlib import Path
+
+@dataclass
+class Manifest:
+	version : str
+	""" The version string of the currently installed jar """
+	service : str|None
+	""" The SystemD service name the server uses. None if SystemD is not used. """
+
+ESCAPES = { "n": "\n", "r": "\r", "t": "\t", "f": "\f" }
+""" The escape sequences that do not stand for themselves """
+
+def parseConfig(file : io.TextIOBase) -> dict[str,str]:
+	"""	Reads a key=value config file, in Java's properties format, i.e.
+		'#' and '!' comments; '=', ':', or whitespace separators; escape sequences and line continuations.
+		Later entries silently override earlier ones. """
+	conf = {}
+	key = None
+	token = ""
+
+	def skipIndent() -> str:
+		""" Skips the non-breaking whitespace. Returns the next character, or '' at EOF. """
+		c = file.read(1)
+		while c and c in " \t\f":
+			c = file.read(1)
+		return c
+
+	def flush():
+		""" Stores the entry that was just read, if any """
+		nonlocal key, token
+		if key is not None:
+			conf[key] = token
+		elif token:
+			# a line without a separator is a key with an empty value
+			conf[token] = ""
+		key, token = None, ""
+
+	c = file.read(1)
+
+	while c:
+		if c == "\\":
+			e = file.read(1)
+
+			if e == "u":
+				# int() would also accept signs, underscores and padding
+				digits = file.read(4)
+				if len(digits) != 4 or not all(d in string.hexdigits for d in digits):
+					raise ValueError(f"Malformed \\u escape: {digits!r}")
+				token += chr(int(digits, 16))
+			elif e == "\n":
+				# a line continuation, which also eats the next line's indentation
+				c = skipIndent()
+				continue
+			else:
+				# an escape at the end of input continues into nothing, so "" is dropped
+				token += ESCAPES.get(e, e)
+		elif c == "\n":
+			flush()
+		elif key is None and not token and (c.isspace() or c in "#!"):
+			# this is either the indentation before a key, or a comment, which is
+			# only recognized at the start of a logical line
+			if c in "#!":
+				while c and c != "\n":
+					c = file.read(1)
+				continue
+		elif key is None and (c in "=:" or c.isspace()):
+			explicit = c in "=:"
+			key, token = token, ""
+			c = skipIndent()
+
+			# a whitespace separator may still be followed by an explicit one
+			if not explicit and c in ("=", ":"):
+				c = skipIndent()
+
+			continue
+		else:
+			token += c
+
+		c = file.read(1)
+
+	flush()
+	return conf
+
+def readManifest() -> Manifest|None:
+	""" Reads mcaas's own manifest file, or returns None if the current dir has none """
+	try:
+		with Path(".mcaas").open("r") as f:
+			conf = parseConfig(f)
+	except FileNotFoundError:
+		return None
+
+	version = conf.pop("version", None)
+
+	if version is None:
+		raise ValueError("Malformed manifest file: Missing 'version' key")
+
+	service = conf.pop("service", None)
+
+	if conf:
+		raise ValueError(f"Malformed manifest file: Superfluous keys {', '.join(conf)}")
+
+	return Manifest(version, service)
 
 def start():
 	""" Starts the server. Does not daemonize, runs until the server is stopped """
