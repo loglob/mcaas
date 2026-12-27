@@ -6,11 +6,16 @@ import os
 import subprocess
 import sys
 import string
-from dataclasses import dataclass, fields, MISSING
+from dataclasses import dataclass, fields, replace, MISSING
 from pathlib import Path
 from types import UnionType
-from typing import Never, Union, get_args, get_origin, get_type_hints
+from typing import Any, Never, Union, get_args, get_origin, get_type_hints
 from psutil import Process, NoSuchProcess
+import json
+from urllib.request import urlopen
+import hashlib
+import shutil
+import tempfile
 
 @dataclass
 class Manifest:
@@ -21,8 +26,14 @@ class Manifest:
 	jre : str|None = None
 	""" Path to the JRE to use. Omit to use the one in PATH instead. """
 
+MANIFEST_FILE = Path(".mcaas")
+""" The file used to track server metadata """
+
 PID_FILE = Path("mcaas.pid")
 """ The PID file used in standalone mode """
+
+JAR_FILE = Path("server.jar")
+""" The executed jar """
 
 ESCAPES = { "n": "\n", "r": "\r", "t": "\t", "f": "\f" }
 """ The escape sequences that do not stand for themselves """
@@ -140,12 +151,34 @@ def error(msg : str) -> Never:
 def readManifest() -> Manifest|None:
 	""" Reads the manifest of the server in the working directory, or None if it has none """
 	try:
-		with Path(".mcaas").open("r") as f:
+		with MANIFEST_FILE.open("r") as f:
 			conf = parseConfig(f)
 	except FileNotFoundError:
 		return None
 
 	return fromConfig(Manifest, conf, "manifest file")
+
+def writeManifest(manifest : Manifest) -> None:
+	""" Overwrites the manifest file """
+	fd, tmpName = tempfile.mkstemp(dir=MANIFEST_FILE.parent, prefix=MANIFEST_FILE.name, suffix=".part")
+	tmpPath = Path(tmpName)
+
+	try:
+		with open(fd, "w+") as f:
+			for field,val in vars(manifest).items():
+				if val is not None:
+					print(f"{field}={val}", file=f)
+
+		try:
+			mode = MANIFEST_FILE.stat().st_mode & 0o777
+		except FileNotFoundError:
+			mode = 0o644
+
+		# mkstemp creates the file private, but the server may run as another user
+		os.chmod(tmpPath, mode)
+		os.replace(tmpPath, MANIFEST_FILE)
+	finally:
+		tmpPath.unlink(missing_ok=True)
 
 def readProperties() -> dict[str,str]|None:
 	try:
@@ -263,7 +296,95 @@ def stop():
 
 def update(version : str, force : bool):
 	""" Changes the installed game version """
-	raise NotImplementedError
+	old = readManifest()
+
+	if old is None and not force:
+		error("Not a mcaas directory")
+	if old is not None and getRunningProcess(old) is not None:
+		error("Stop the server before updating")
+
+	game,_,mod = version.partition('+')
+
+	match mod:
+		case '':
+			with urlopen("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", timeout=10) as r:
+				index : dict[str,Any] = json.load(r)
+			
+			match game:
+				case 'latest' | 'latest_release':
+					game = index["latest"]["release"]
+				case 'latest_snapshot':
+					game = index["latest"]["snapshot"]
+
+			version = game # normalize 'latest' and e.g. '1.20.1+'
+			url = next((e["url"] for e in index["versions"] if e["id"] == game), None)
+
+			if url is None:
+				# This is also hit if Mojang screws up the manifest and pins a non-existent latest entry
+				error(f"Minecraft version '{game}' does not exist")
+
+			with urlopen(url, timeout=10) as r:
+				metadata : dict[str,Any] = json.load(r)
+
+			dl = metadata["downloads"].get("server")
+
+			if dl is None:
+				error(f"Mojang does not publish a server for version {game}")
+
+			# Double-check an existing server jar but skip download
+			if old is not None and old.version == game:
+				try:
+					with JAR_FILE.open('rb') as f:
+						digest = hashlib.file_digest(f, "sha1").hexdigest()
+					
+					if digest == dl["sha1"]:
+						print(f"Server already at version {game}")
+						return
+				except FileNotFoundError:
+					pass # silently ignore missing JAR
+
+			# the temp file shares a directory with the jar, so it is on the same filesystem
+			fd, tmpName = tempfile.mkstemp(dir=JAR_FILE.parent, prefix=JAR_FILE.name, suffix=".part")
+			tmpPath = Path(tmpName)
+
+			try:
+				# TODO: metadata also has recommended JVM args, maybe copy those in future
+				with open(fd, "w+b") as tmp:
+					with urlopen(dl["url"], timeout=10) as r:
+						shutil.copyfileobj(r, tmp)
+
+					# seeking also flushes, so the digest covers the whole download
+					tmp.seek(0)
+					digest = hashlib.file_digest(tmp, "sha1").hexdigest()
+
+				if digest != dl["sha1"]:
+					error("Downloaded jar did not match checksum!")
+
+				try:
+					mode = JAR_FILE.stat().st_mode & 0o777
+				except FileNotFoundError:
+					mode = 0o644
+
+				# mkstemp creates the file private, but the server may run as another user
+				os.chmod(tmpPath, mode)
+				# a rename leaves a running server's already-open jar untouched
+				os.replace(tmpPath, JAR_FILE)
+			finally:
+				# after a successful replace the temp file is already gone
+				tmpPath.unlink(missing_ok=True)
+		case 'fabric':
+			raise NotImplementedError()
+		# In future we might also support optifine/(neo)forge here
+		case _:
+			error(f"Unsupported version suffix '{mod}'")
+
+	if old is None:
+		writeManifest(Manifest(version = version))
+		print(f"Installed version {version}")
+	else:
+		writeManifest(replace(old, version = version))
+		print(f"Updated version {old.version} -> {version}")
+
 
 def backup():
 	""" Creates a timestamped world backup """
