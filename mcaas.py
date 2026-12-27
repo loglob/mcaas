@@ -3,12 +3,14 @@
 import argparse
 import io
 import os
+import subprocess
 import sys
 import string
 from dataclasses import dataclass, fields, MISSING
 from pathlib import Path
 from types import UnionType
-from typing import Union, get_args, get_origin, get_type_hints
+from typing import Never, Union, get_args, get_origin, get_type_hints
+from psutil import Process, NoSuchProcess
 
 @dataclass
 class Manifest:
@@ -18,6 +20,9 @@ class Manifest:
 	""" The SystemD service name the server uses. None if SystemD is not used. """
 	jre : str|None = None
 	""" Path to the JRE to use. Omit to use the one in PATH instead. """
+
+PID_FILE = Path("mcaas.pid")
+""" The PID file used in standalone mode """
 
 ESCAPES = { "n": "\n", "r": "\r", "t": "\t", "f": "\f" }
 """ The escape sequences that do not stand for themselves """
@@ -149,12 +154,70 @@ def readProperties() -> dict[str,str]|None:
 	except FileNotFoundError:
 		return None
 
+def getRunningProcess(m : Manifest) -> Process|None:
+	""" Reports the PID of the running server instance, if any """
+
+	if m.service is None:
+		try:
+			fileTime = PID_FILE.stat().st_mtime
+			pid = int(PID_FILE.read_text())
+		except FileNotFoundError:
+			return None
+		except ValueError:
+			# FIXME: Create + Write not atomic; so this could race with a concurrent start
+			print("WARN: Malformed PID file!", file=sys.stderr)
+			PID_FILE.unlink(missing_ok=True)
+			return None
+
+		try:
+			p = Process(pid)
+		except NoSuchProcess:
+			# stale PID file
+			PID_FILE.unlink(missing_ok=True)
+			return None
+		
+		# a server writes its own PID file, so it must predate that file
+		if p.create_time() > fileTime:
+			PID_FILE.unlink(missing_ok=True)
+			return None
+
+		return p
+	else:
+		query = [ "systemctl", "show", "--property", "MainPID", "--property", "LoadState", m.service ]
+
+		try:
+			out = subprocess.run(query, capture_output=True, text=True, check=True)
+		except FileNotFoundError:
+			error("systemctl is not available")
+		except subprocess.CalledProcessError as e:
+			error(f"Cannot query SystemD service '{m.service}': {e.stderr.strip()}")
+
+		# systemctl prints one KEY=VALUE per line, in an order it does not promise
+		shown = dict( l.split('=', 1) for l in out.stdout.splitlines() if '=' in l )
+
+		if shown.get("LoadState") == "not-found":
+			error(f"There is no SystemD service named '{m.service}'")
+
+		pid = int(shown.get("MainPID") or 0)
+
+		if pid == 0:
+			# the service is loaded, but not running
+			return None
+		
+		try:
+			return Process(pid)
+		except NoSuchProcess:
+			print("WARN: Lost race condition against SystemD, likely concurrent start/stop", file=sys.stderr)
+			return None
+
 def start():
 	""" Starts the server. Does not daemonize, runs until the server is stopped """
 	manifest = readManifest()
 
 	if manifest is None:
 		error("Not a mcaas directory")
+	if manifest.service is None and getRunningProcess(manifest) is not None:
+		error("Server already running")
 
 	props = readProperties()
 
@@ -170,9 +233,8 @@ def start():
 	except FileNotFoundError:
 		pass
 
-	if not manifest.service:
-		# TODO: check for running server and refuse startup (otherwise this clobbers PID and this process dies anyways)
-		Path("mcaas.pid").write_text(str(os.getpid()))
+	if manifest.service is None:
+		PID_FILE.write_text(str(os.getpid()))
 
 	# just in case anything is left in buffer before exec
 	sys.stderr.flush()
@@ -181,8 +243,23 @@ def start():
 	os.execvp(manifest.jre or "java", ["java", *jreArgs, "-jar", "server.jar", "nogui"])
 
 def stop():
-	""" Performs graceful shutdown of the server. Blocks until the server is actually stopped """
-	raise NotImplementedError
+	""" Performs graceful shutdown of the server. In standalone mode, blocks until the server is actually stopped. """
+	manifest = readManifest()
+
+	if manifest is None:
+		error("Not a mcaas directory")
+
+	proc = getRunningProcess(manifest)
+
+	if proc is None:
+		error("Server not running")
+
+	execute(["stop"]) # TODO: use lower-level RCON operation here
+
+	if manifest.service is None:
+		proc.wait()
+		# TODO: timeout-kill-loop
+		PID_FILE.unlink(missing_ok=True)
 
 def update(version : str, force : bool):
 	""" Changes the installed game version """
