@@ -14,7 +14,8 @@ from types import UnionType
 from typing import IO, Any, Never, Union, get_args, get_origin, get_type_hints
 from psutil import Process, NoSuchProcess
 import json
-from urllib.request import urlopen
+from urllib.request import urlopen, HTTPError
+from urllib.error import HTTPError
 import hashlib
 import shutil
 import tempfile
@@ -283,8 +284,8 @@ def start():
 	# just in case anything is left in buffer before exec
 	sys.stderr.flush()
 	sys.stdout.flush()
-	# TODO: check what the proper jar file is (fabric launcher?)
-	os.execvp(manifest.jre or "java", ["java", *jreArgs, "-jar", "server.jar", "nogui"])
+
+	os.execvp(manifest.jre or "java", ["java", *jreArgs, "-jar", str(JAR_FILE), "nogui"])
 
 def stop():
 	""" Performs graceful shutdown of the server. In standalone mode, blocks until the server is actually stopped. """
@@ -319,7 +320,7 @@ def update(version : str, force : bool):
 	match mod:
 		case '':
 			with urlopen("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", timeout=10) as r:
-				index : dict[str,Any] = json.load(r)
+				index = json.load(r)
 			
 			match game:
 				case 'latest' | 'latest_release':
@@ -367,7 +368,26 @@ def update(version : str, force : bool):
 					error("Downloaded jar did not match checksum!")
 		
 		case 'fabric':
-			raise NotImplementedError()
+			if game in ("latest", "latest_release", "latest_snapshot"):
+				with urlopen("https://meta.fabricmc.net/v2/versions/game", timeout=10) as r:
+					index = json.load(r)
+				match game:
+					case "latest" | "latest_release":
+						game = next(e["version"] for e in index if e["stable"])
+					case "latest_snapshot":
+						game = next(e["version"] for e in index)
+				version = f"{game}+{mod}"
+
+			with atomicWrite(JAR_FILE) as tmp:
+				try:
+					with urlopen(f"https://meta.fabricmc.net/v2/versions/loader/{game}/stable/stable/server/jar", timeout=10) as f:
+						shutil.copyfileobj(f, tmp)
+				except HTTPError as e:
+					error(f"Could not fetch fabric jar: Status {e.code} {e.read().decode()}")
+
+			# that jar is a thin shim that will pull the actual jar on next start
+			# FIXME: should we force-fetch that now? --initSettings doesn't start server but creates config files.
+			# We might also want to explicitly pin the fabric version e.g. `26.4+fabric@0.20.1`
 		
 		# In future we might also support optifine/(neo)forge here
 		case _:
