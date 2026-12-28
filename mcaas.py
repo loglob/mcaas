@@ -38,6 +38,9 @@ PID_FILE = Path("mcaas.pid")
 JAR_FILE = Path("server.jar")
 """ The executed jar """
 
+MODS_DIR = Path("mods")
+""" The directory fabric uses for mods """
+
 ESCAPES = { "n": "\n", "r": "\r", "t": "\t", "f": "\f" }
 """ The escape sequences that do not stand for themselves """
 
@@ -252,7 +255,7 @@ def getRunningProcess(m : Manifest) -> Process|None:
 		try:
 			return Process(pid)
 		except NoSuchProcess:
-			print("WARN: Lost race condition against SystemD, likely concurrent start/stop", file=sys.stderr)
+			print("WARN: Lost race condition against SystemD! Likely due to concurrent start/stop", file=sys.stderr)
 			return None
 
 def start():
@@ -400,6 +403,8 @@ def update(version : str, force : bool):
 		writeManifest(replace(old, version = version))
 		print(f"Updated version {old.version} -> {version}")
 
+		if mod and MODS_DIR.is_dir() and any(MODS_DIR.iterdir()):
+			print("WARN: You have an existing mods folder that is most likely out of date and may prevent the server from starting!")
 
 def backup():
 	""" Creates a timestamped world backup """
