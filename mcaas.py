@@ -6,10 +6,12 @@ import os
 import subprocess
 import sys
 import string
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace, MISSING
 from pathlib import Path
 from types import UnionType
-from typing import Any, Never, Union, get_args, get_origin, get_type_hints
+from typing import IO, Any, Never, Union, get_args, get_origin, get_type_hints
 from psutil import Process, NoSuchProcess
 import json
 from urllib.request import urlopen
@@ -158,27 +160,36 @@ def readManifest() -> Manifest|None:
 
 	return fromConfig(Manifest, conf, "manifest file")
 
-def writeManifest(manifest : Manifest) -> None:
-	""" Overwrites the manifest file """
-	fd, tmpName = tempfile.mkstemp(dir=MANIFEST_FILE.parent, prefix=MANIFEST_FILE.name, suffix=".part")
+@contextmanager
+def atomicWrite(path : Path, mode : str = "w+b") -> Iterator[IO[Any]]:
+	""" Overwrites `path` atomically by providing a temporary buffer file that is then swapped in. """
+	# the temp file shares a directory with its target, so it is on the same filesystem
+	fd, tmpName = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".part")
 	tmpPath = Path(tmpName)
 
 	try:
-		with open(fd, "w+") as f:
-			for field,val in vars(manifest).items():
-				if val is not None:
-					print(f"{field}={val}", file=f)
+		with open(fd, mode) as f:
+			yield f
 
 		try:
-			mode = MANIFEST_FILE.stat().st_mode & 0o777
+			perm = path.stat().st_mode & 0o777
 		except FileNotFoundError:
-			mode = 0o644
+			perm = 0o644
 
-		# mkstemp creates the file private, but the server may run as another user
-		os.chmod(tmpPath, mode)
-		os.replace(tmpPath, MANIFEST_FILE)
+		# mkstemp creates the file private, but other users may need to read the target
+		os.chmod(tmpPath, perm)
+		# a rename leaves an already-open handle on the old file untouched
+		os.replace(tmpPath, path)
 	finally:
+		# after a successful replace the temp file is already gone
 		tmpPath.unlink(missing_ok=True)
+
+def writeManifest(manifest : Manifest) -> None:
+	""" Overwrites the manifest file """
+	with atomicWrite(MANIFEST_FILE, "w") as f:
+		for field,val in vars(manifest).items():
+			if val is not None:
+				print(f"{field}={val}", file=f)
 
 def readProperties() -> dict[str,str]|None:
 	try:
@@ -343,37 +354,21 @@ def update(version : str, force : bool):
 				except FileNotFoundError:
 					pass # silently ignore missing JAR
 
-			# the temp file shares a directory with the jar, so it is on the same filesystem
-			fd, tmpName = tempfile.mkstemp(dir=JAR_FILE.parent, prefix=JAR_FILE.name, suffix=".part")
-			tmpPath = Path(tmpName)
+			# TODO: metadata also has recommended JVM args, maybe copy those in future
+			# a failed checksum leaves the block early, so a running server keeps its old jar
+			with atomicWrite(JAR_FILE) as tmp:
+				with urlopen(dl["url"], timeout=10) as r:
+					shutil.copyfileobj(r, tmp)
 
-			try:
-				# TODO: metadata also has recommended JVM args, maybe copy those in future
-				with open(fd, "w+b") as tmp:
-					with urlopen(dl["url"], timeout=10) as r:
-						shutil.copyfileobj(r, tmp)
+				# seeking also flushes, so the digest covers the whole download
+				tmp.seek(0)
 
-					# seeking also flushes, so the digest covers the whole download
-					tmp.seek(0)
-					digest = hashlib.file_digest(tmp, "sha1").hexdigest()
-
-				if digest != dl["sha1"]:
+				if hashlib.file_digest(tmp, "sha1").hexdigest() != dl["sha1"]:
 					error("Downloaded jar did not match checksum!")
-
-				try:
-					mode = JAR_FILE.stat().st_mode & 0o777
-				except FileNotFoundError:
-					mode = 0o644
-
-				# mkstemp creates the file private, but the server may run as another user
-				os.chmod(tmpPath, mode)
-				# a rename leaves a running server's already-open jar untouched
-				os.replace(tmpPath, JAR_FILE)
-			finally:
-				# after a successful replace the temp file is already gone
-				tmpPath.unlink(missing_ok=True)
+		
 		case 'fabric':
 			raise NotImplementedError()
+		
 		# In future we might also support optifine/(neo)forge here
 		case _:
 			error(f"Unsupported version suffix '{mod}'")
